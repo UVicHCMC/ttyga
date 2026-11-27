@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 APP_NAME    = "ttyga"
 APP_ID      = "ca.greg.ttyga"
-APP_VERSION = "0.6.62"
+APP_VERSION = "0.6.63"
 APP_AUTHOR  = "greg"
 
 # Inset, in px, between a terminal and an adjacent Gtk.Paned separator. The
@@ -5682,7 +5682,7 @@ class DevFrame(Adw.Application):
     def _start_quota_watch(self):
         """Read quota.json now, then watch it. Called once, after the clock
         widgets exist — _load_quota() redraws them."""
-        self._load_quota()
+        self._load_quota(startup=True)
         try:
             gfile = Gio.File.new_for_path(str(QUOTA_FILE))
             # The monitor must stay referenced on self. A Gio.FileMonitor
@@ -5702,10 +5702,16 @@ class DevFrame(Adw.Application):
         self._load_quota()
         return True
 
-    def _load_quota(self):
+    def _load_quota(self, startup=False):
         """Re-read quota.json. Absent, unreadable and malformed all mean
         'no countdown' — the hook writes it atomically, but it is still a
-        file another process owns."""
+        file another process owns.
+
+        On startup the app always opens on the clock. quota.json outlives
+        ttyga and _quota_ack does not, so without this a reset that passed
+        overnight fires the expiry alarm on every morning launch. A limit
+        still pending is left armed — its reset time shows on the sub-line,
+        a click on the clock opens it, and the alarm still fires on time."""
         try:
             with open(QUOTA_FILE, 'r') as f:
                 data = json.load(f)
@@ -5721,6 +5727,12 @@ class DevFrame(Adw.Application):
             self._quota_alarm_at = None
             self._quota_pulse    = False
             self._quota_shown    = None
+        if startup:
+            resets_at = self._quota_reset_at()
+            if resets_at is not None:
+                self._quota_shown = resets_at       # no auto-present at launch
+                if resets_at <= time.time():
+                    self._quota_ack = resets_at     # reset passed while closed
         self._update_clock()
 
     def _quota_reset_at(self):

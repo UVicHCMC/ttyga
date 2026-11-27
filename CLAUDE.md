@@ -239,6 +239,12 @@ On the ttyga side:
   switching back to the clock stands. A *running* stopwatch is never taken off
   screen for a new countdown, but the expiry alarm does take over — it restores
   the previous mode when it quiets, and the stopwatch keeps counting throughout.
+- **Launch always opens on the clock** (`_load_quota(startup=True)`).
+  `quota.json` outlives the app but `_quota_ack` does not, so a reset that
+  passed while ttyga was closed is acknowledged silently, with no alarm and no
+  notify-send. Without that, every morning launch flashed a red 00:00:00. A
+  limit still pending is marked `_quota_shown` so it stays armed but is not
+  presented.
 
 ### Focus grab timing
 
