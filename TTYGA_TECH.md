@@ -175,6 +175,36 @@ Opens an SSH connection by running `ssh [-p port] [user@]host`.
 
 Clicking this profile runs: `ssh deploy@prod.example.com -t 'tmux attach -t prod || tmux new -s prod'`
 
+**Other SSH options (ProxyJump, ControlMaster, IdentityFile, …):** ttyga builds the command from `-p`, `user@host` and the tmux suffix only. It does not pass arbitrary `-o` flags, so putting `ProxyJump` or `ControlMaster` under `options:` does nothing. Set them in `~/.ssh/config` instead and point the profile at the alias. Because the host string is the alias, ssh applies the full config at connect time.
+
+```
+# ~/.ssh/config
+Host internal-db
+    HostName db.internal.example.com
+    User admin
+    ProxyJump bastion.example.com
+    IdentityFile ~/.ssh/id_ed25519_work
+
+Host bastion.example.com
+    User greg
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 10m
+```
+
+```yaml
+- name: Internal DB
+  type: ssh
+  group: Remote
+  options:
+    host: internal-db
+```
+
+Notes:
+
+- `ControlMaster auto` plus `ControlPersist` lets later tabs to the same host reuse the first connection, so they open without a new handshake or password prompt. The master stays alive for `ControlPersist` after its last session closes.
+- `ControlPath` must stay short. Unix socket paths are limited to about 108 bytes, and a long path fails with a confusing error. `%C` (a hash of the connection details) is a shorter alternative.
+
 ---
 
 ### Clippet profiles

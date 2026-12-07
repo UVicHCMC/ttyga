@@ -417,7 +417,7 @@ For full details of the YAML structure and every available field, see `TTYGA_TEC
 
 ### SSH using a ~/.ssh/config alias
 
-Leave `user` and `port` blank — ssh resolves them from your config file. Use **From SSH config…** in the editor to auto-populate.
+Leave `user` and `port` blank — ssh resolves them from your config file. Use **From SSH config…** in the editor to auto-populate. Options such as `ProxyJump`, `ControlMaster` and `IdentityFile` also belong in `~/.ssh/config`, not in the profile. See [`TTYGA_TECH.md`](TTYGA_TECH.md) for a worked example.
 
 ```yaml
 - name: Prod

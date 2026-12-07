@@ -143,6 +143,20 @@ profiles:
     options:
       host: project-x    # alias defined in ~/.ssh/config
 
+  # SSH through a bastion. ProxyJump lives in ~/.ssh/config, not here:
+  # ttyga passes only -p and user@host, so 'options' cannot carry -o flags.
+  # Matching ~/.ssh/config:
+  #   Host internal-db
+  #       HostName db.internal.example.com
+  #       User admin
+  #       ProxyJump bastion.example.com
+  - name: Internal DB
+    group: Remote
+    type: ssh
+    icon: network-server-symbolic
+    options:
+      host: internal-db
+
   # ------------------------------------------------------------------
   # Projects — open a local project directory in a new tab
   # ------------------------------------------------------------------
