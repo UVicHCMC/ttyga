@@ -1,0 +1,582 @@
+# ttyga TUI / macOS Port
+
+## Objective
+
+Investigate and, if technically sound, convert **ttyga** from its current GTK/VTE desktop UI into a **cross-platform terminal UI (TUI)**, with **Linux and macOS** as the minimum supported platforms.
+
+The goal is **not** to create a simplified terminal manager. The goal is to preserve ttyga's existing functionality and user model while replacing the GTK/VTE frontend with a high-quality TUI.
+
+The existing ttyga repository is:
+
+https://github.com/UVicHCMC/ttyga
+
+Relevant projects to investigate:
+
+* https://github.com/sinelaw/fresh
+* https://ratatui.rs
+* https://github.com/eugenioenko/tttand
+* https://github.com/paradise-runner/toast
+
+Also investigate the current state of the Ratatui terminal-emulation ecosystem, particularly `tui-term` and whatever terminal/PTY implementation Fresh and ttt currently use.
+
+---
+
+# First: investigate, don't code blindly
+
+Before implementing the rewrite, inspect the current ttyga codebase thoroughly.
+
+Establish:
+
+1. What functionality currently exists.
+2. Which functionality is UI-specific.
+3. Which functionality can be moved directly into a UI-independent core.
+4. How ttyga currently creates and manages PTYs and VTE terminals.
+5. How tabs, panes, splits, layouts and sessions are represented.
+6. How profile inheritance and variables work.
+7. How tmux integration works.
+8. How OSC 7 and terminal titles are handled.
+9. How keyboard and mouse input currently flows.
+10. Which current features depend intrinsically on GTK/VTE.
+
+Then inspect Fresh, Ratatui, ttt and Toast to determine how they solve:
+
+* PTYs
+* terminal emulation
+* resize
+* keyboard input
+* mouse input
+* alternate screen
+* colours
+* Unicode
+* clipboard
+* terminal escape sequences
+* application mouse reporting
+* macOS support
+* Linux support
+* session management
+
+Do not assume `tui-term` is automatically the correct choice merely because it exists.
+
+The terminal emulator is the riskiest component of this project.
+
+---
+
+# Core requirement: preserve functionality
+
+The following functionality should be retained unless there is a compelling technical reason that makes it impossible:
+
+* Profile sidebar
+* Profile search
+* SSH profiles
+* Local shell profiles
+* Command/clippet profiles
+* Profile variables/prompts
+* Profile inheritance
+* Profile groups
+* Profile layouts
+* Arbitrary pane splitting
+* Tabs
+* Multiple terminals
+* Tab merging
+* Persistent sessions/state
+* Terminal titles
+* OSC 7 working-directory detection
+* Environment variables
+* Working directories
+* tmux integration
+* Background/activity indication
+* Configurable colours
+* Search
+* Profile editor
+* Preferences
+* Keyboard shortcuts
+* Help
+* Notifications
+* Stopwatch/timers
+* External application launching
+* Mouse interaction
+* Terminal resizing
+* Terminal applications running inside panes
+* SSH sessions
+* Normal local shell sessions
+
+The existing YAML/profile format should be preserved if at all practical.
+
+Do not redesign ttyga's conceptual user model merely because the UI is changing.
+
+---
+
+# Terminal compatibility is critical
+
+The TUI must remain a real terminal application, not a pseudo-terminal approximation that only works for shells.
+
+The implementation must be tested against at least:
+
+* bash
+* zsh
+* ssh
+* tmux
+* htop
+* vim/neovim
+* less
+* `top`
+* interactive CLI applications
+* applications using alternate screen mode
+* applications using mouse reporting
+* true-colour applications
+* 256-colour applications
+* Unicode-heavy applications
+* Claude Code or comparable full-screen terminal applications
+
+Test:
+
+* Ctrl+C
+* Ctrl+D
+* Ctrl+Z
+* function keys
+* arrow keys
+* Home/End
+* Page Up/Page Down
+* bracketed paste
+* alternate screen
+* terminal resize
+* mouse reporting
+* application cursor mode
+* clipboard
+* true colour
+* 256 colour
+* Unicode
+* OSC 7
+* OSC 2/title changes
+* SSH resize propagation
+* tmux
+* scrolling
+* selection/copy behaviour
+
+Terminal compatibility takes precedence over cosmetic features.
+
+---
+
+# TUI technology
+
+Ratatui is the current preferred UI framework unless investigation shows a significant technical reason otherwise.
+
+Evaluate:
+
+* Ratatui
+* Crossterm
+* `tui-term`
+* other current terminal-emulation crates
+* the implementations used by Fresh and ttt
+
+The resulting architecture should conceptually look like:
+
+```
+ttyga
+   │
+   ├── core/application state
+   │
+   ├── profile/configuration system
+   │
+   ├── session management
+   │
+   ├── PTY management
+   │
+   ├── terminal emulator
+   │
+   └── Ratatui UI
+```
+
+The core/profile/session logic should not depend on Ratatui.
+
+---
+
+# Target architecture
+
+Aim for a separation approximately like:
+
+```
+ttyga/
+  core/
+    profile
+    config
+    inheritance
+    variables
+    layout
+    session
+    state
+
+  terminal/
+    pty
+    terminal emulator
+    session
+    input
+    resize
+
+  ui/
+    app
+    sidebar
+    tabs
+    panes
+    dialogs
+    profile editor
+    preferences
+    help
+
+  platform/
+    linux
+    macos
+```
+
+Do not slavishly follow this directory structure. It is an architectural goal, not a requirement.
+
+The important property is that ttyga's application logic is independent of the presentation layer.
+
+---
+
+# UI concept
+
+The resulting interface should feel like a polished terminal workspace manager.
+
+Conceptually:
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│ ttyga                                                       │
+├───────────────────┬─────────────────────────────────────────┤
+│ Profiles          │  cadfael   guava   deploy               │
+│                   ├─────────────────────────────────────────┤
+│ LAB MACHINES      │                                         │
+│   cadfael         │  $ ssh hcmc@cadfael                    │
+│   guava           │                                         │
+│   vertexer        │                                         │
+│                   │                                         │
+│ COMMANDS          │                                         │
+│   disk usage      │                                         │
+│   logs            │                                         │
+│                   │                                         │
+├───────────────────┴─────────────────────────────────────────┤
+│ status / shortcuts / activity                               │
+└─────────────────────────────────────────────────────────────┘
+```
+
+Pane layouts must support arbitrary nesting/splitting.
+
+The sidebar, tabs and other TUI widgets should be implemented using Ratatui's layout/widget model rather than hard-coded terminal coordinates.
+
+---
+
+# Things that can legitimately be lost
+
+Do not waste substantial effort attempting to reproduce functionality that fundamentally depends on a graphical desktop.
+
+These are acceptable losses:
+
+### Terminal font selection
+
+The TUI cannot choose the user's terminal emulator's font.
+
+Remove or deprecate the existing ttyga terminal-font preference.
+
+### Background images
+
+Do not require Kitty graphics, Sixel, iTerm-specific escape sequences, etc. merely to reproduce the existing background-image feature.
+
+This feature can be dropped.
+
+### GTK/libadwaita appearance
+
+Obviously not applicable.
+
+### Native desktop menus
+
+Replace with TUI menus/keybindings.
+
+### Native file pickers
+
+Replace with TUI equivalents where necessary.
+
+---
+
+# Things that should remain
+
+Desktop/platform integration should be abstracted rather than removed where practical.
+
+For example:
+
+```
+NotificationService
+    Linux → desktop notification
+    macOS → Notification Center
+```
+
+Likewise, external applications should use platform-neutral mechanisms where appropriate:
+
+Linux:
+
+```
+xdg-open
+```
+
+macOS:
+
+```
+open
+```
+
+Avoid GTK-specific assumptions.
+
+---
+
+# macOS support
+
+macOS is a first-class target, not a later experiment.
+
+The implementation should work on:
+
+* macOS Apple Silicon
+* macOS Intel, if practical
+* Linux x86_64
+* Linux ARM64, if practical
+
+Investigate PTY APIs and terminal behaviour on macOS specifically.
+
+Do not introduce Linux-only assumptions into the terminal/session layer.
+
+Where platform-specific functionality is required, isolate it behind a small abstraction.
+
+---
+
+# Do not reimplement SSH
+
+ttyga should continue to launch normal system programs such as:
+
+```
+ssh
+bash
+zsh
+tmux
+docker
+etc.
+```
+
+Do not implement SSH protocol functionality inside ttyga.
+
+The basic architecture should remain:
+
+```
+ttyga
+   │
+   ▼
+  PTY
+   │
+   ▼
+  ssh
+   │
+   ▼
+remote shell
+```
+
+or:
+
+```
+ttyga
+   │
+   ▼
+  PTY
+   │
+   ▼
+local shell
+```
+
+ttyga's responsibility is to provide the terminal/session environment around those processes.
+
+---
+
+# Mouse/event routing
+
+Design this carefully.
+
+Mouse events need to be routed according to context:
+
+```
+mouse event
+   │
+   ├── sidebar → TUI interaction
+   │
+   ├── tab bar → tab interaction
+   │
+   ├── pane border → resize/split interaction
+   │
+   └── terminal → PTY/application
+```
+
+At the same time, terminal applications such as tmux and htop must be able to receive mouse events when mouse reporting is enabled.
+
+Do not simply consume all mouse events at the ttyga UI layer.
+
+---
+
+# Profile/configuration compatibility
+
+Preserve the current configuration/profile model wherever possible.
+
+Do not unnecessarily change YAML schemas merely because the frontend has changed.
+
+Existing ttyga users should ideally be able to point the new implementation at their existing configuration and have it work.
+
+If schema changes are unavoidable, provide migration or backwards compatibility.
+
+---
+
+# Implementation strategy
+
+Do this incrementally.
+
+## Phase 1 — Architecture audit
+
+Produce a concise report covering:
+
+* current ttyga architecture
+* current functionality inventory
+* GTK/VTE dependencies
+* proposed core/UI split
+* PTY/terminal-emulator options
+* Fresh architecture
+* ttt architecture
+* Ratatui suitability
+* macOS considerations
+* known risks
+
+Do not start a massive rewrite before this is understood.
+
+## Phase 2 — Terminal prototype
+
+Build a minimal prototype that proves:
+
+* Ratatui
+* PTY
+* terminal emulator
+* local shell
+* SSH
+* resize
+* keyboard input
+* mouse input
+* colours
+* alternate screen
+* tmux
+
+Work out whether the selected terminal-emulation stack is actually viable.
+
+This prototype should be deliberately ugly.
+
+The objective is technical validation, not UI polish.
+
+## Phase 3 — Core extraction
+
+Separate ttyga's:
+
+* profiles
+* configuration
+* inheritance
+* variables
+* layouts
+* session state
+
+from GTK.
+
+Preserve behaviour.
+
+## Phase 4 — TUI
+
+Implement:
+
+1. terminal pane
+2. pane layout
+3. tabs
+4. sidebar
+5. profile selection
+6. profile search
+7. keyboard navigation
+8. mouse interaction
+9. profile editor
+10. preferences
+11. dialogs/help
+12. remaining functionality
+
+## Phase 5 — Platform testing
+
+Test the same configuration and workflows on:
+
+* Linux
+* macOS Intel, if available
+* macOS Apple Silicon
+
+Pay particular attention to PTY behaviour and terminal compatibility.
+
+---
+
+# Quality bar
+
+This should not feel like a crude ncurses utility.
+
+The target is closer to the level of polish demonstrated by projects such as Fresh and ttt:
+
+* clean layout
+* responsive resizing
+* sensible keyboard navigation
+* mouse support
+* useful visual hierarchy
+* good handling of terminal dimensions
+* no flickering
+* no unnecessary redraws
+* usable on small terminals
+* usable on large terminals
+* sensible behaviour when the sidebar is hidden
+* sensible behaviour when panes become very small
+
+However, ttyga's existing functionality and workflow are more important than copying the visual style of those projects.
+
+---
+
+# Important constraint
+
+Do not simplify away difficult features merely to make the port easier.
+
+In particular, do not respond to technical difficulty by removing:
+
+* nested layouts
+* multiple terminals
+* SSH
+* tmux
+* profile variables
+* inheritance
+* session persistence
+* mouse support
+* terminal application compatibility
+
+Instead, identify the actual technical problem and determine whether the relevant existing TUI projects have already solved it.
+
+---
+
+# Deliverables
+
+First provide:
+
+1. **Feasibility assessment**
+2. **Functionality preservation matrix**
+3. **Recommended Rust/TUI/PTY/terminal-emulator stack**
+4. **Architecture proposal**
+5. **Known limitations**
+6. **Risk assessment**
+7. **Incremental implementation plan**
+
+Then implement the conversion if the feasibility assessment is positive.
+
+The final implementation should be a real, usable ttyga replacement, not merely a demonstration UI.
+
+The central question to answer is:
+
+> Can ttyga retain its existing profile/session/layout/SSH/tmux functionality while replacing GTK/VTE with a Ratatui-based TUI and gaining Linux + macOS portability?
+
+Assume the answer is **probably yes**, but verify that assumption rigorously rather than designing the implementation around it.
