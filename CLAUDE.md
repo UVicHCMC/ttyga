@@ -27,7 +27,7 @@ Bump `APP_VERSION` in `ttyga.py` whenever meaningful changes land — don't ask,
 
 ## Tests
 
-No test runner and no CI — seven standalone scripts, run directly. Keep this list in step with `tests/`; it has gone stale before, and a script nobody knows about is a script nobody runs:
+No test runner and no CI — eight standalone scripts, run directly. Keep this list in step with `tests/`; it has gone stale before, and a script nobody knows about is a script nobody runs:
 
 ```bash
 python3 tests/test_bg_image_css.py        # headless, <1s
@@ -37,6 +37,7 @@ python3 tests/test_sidebar_switch.py      # opens a window, ~7s
 python3 tests/test_sidebar_open_marks.py  # opens a window, ~7s
 python3 tests/test_mouse_grab_hint.py     # opens a window, ~5s
 python3 tests/test_quota_timer.py         # opens a window, ~11s
+python3 tests/test_close_hangup.py        # opens a window three times, ~40s
 ```
 
 They are **point-in-time**, written alongside the features they cover, and coupled to private methods (`_split_pane`, `_update_pane_bars`, `_all_terminals_in`, `_do_close_tab`, `_profile_buttons`, `_on_terminal_mouse_event`, `_load_quota`, `_tick_quota`) — so they will break when those internals move. That is intended: they exist to catch a silent regression in a few fragile seams, not to be a suite anyone maintains for its own sake. If one goes red, the honest options are fix it or delete it; do not leave it failing.
@@ -92,6 +93,7 @@ tab_root (Gtk.Box, hexpand+vexpand)
 - `tab_root` — the top-level `Gtk.Box` for this tab (used to find siblings)
 - `spawn_dir` — the directory the terminal was launched from (fallback for cwd when OSC 7 is unavailable)
 - `pane_bar` — the `Gtk.Box` header strip above the terminal; hidden when only one pane
+- `child_pid` — the shell's PID, set by the spawn callback and removed the moment VTE reaps it (absent = nothing to signal)
 - `select_hint_at` — monotonic time the mouse-grab hint last fired for this pane (absent until it has); lives here so it is reaped with the pane
 
 `_update_pane_bars(tab_root)` is the single hook run at every structural change (restore, both `add_tab` paths, split, close, merge). It shows/hides the pane bars **and** calls `_update_pane_margins()` per terminal.
@@ -155,6 +157,27 @@ To remove a child from `Gtk.Paned`, always use:
 paned.set_start_child(None)   # or set_end_child(None)
 ```
 **Never** call `child.unparent()` on a Paned child. GTK4's internal remove vfunc calls `gtk_widget_unparent()` again, causing a segfault.
+
+### Closing a pane must kill what it runs
+
+`_hangup_pane()` sends SIGHUP to the shell's process group and the pty's
+foreground group before the metadata is dropped. Until 0.6.65 closing relied on
+the `Vte.Terminal` being finalised to close the pty, and it usually was not:
+the shell and `claude` ran on, invisibly, until ttyga quit. Quitting needs no
+such call — process exit closes every pty master and the kernel hangs up.
+
+- **A signal closure must not capture a widget that owns it**, directly or
+  through a parent. The widget → controller → closure → widget cycle runs
+  through GObject, where Python's collector cannot see it, so it leaks for good.
+  Use the emitter argument (`g.get_widget()`) or a `weakref`. The tab label's
+  closures hold their terminal weakly for the same reason.
+- `child_pid` is dropped in `_on_child_exited`, not in the later idle: once
+  reaped, a PID can be reused, and `_hangup()` must never see a stale one.
+- An auto-execute profile runs its command from bash's `--init-file`, where job
+  control is off, so the command **shares the shell's process group**. Comparing
+  the pty's foreground group with the shell's therefore misses it;
+  `_pane_has_foreground_process()` also looks for a child in the shell's own
+  group. Without that, closing a `claude` tab never prompts.
 
 ### Mouse-reporting programs and the Shift override
 

@@ -28,7 +28,9 @@ import yaml
 import json
 import re
 import logging
+import signal
 import time
+import weakref
 from datetime import datetime
 
 gi.require_version('Gtk', '4.0')
@@ -45,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 APP_NAME    = "ttyga"
 APP_ID      = "ca.greg.ttyga"
-APP_VERSION = "0.6.64"
+APP_VERSION = "0.6.65"
 APP_AUTHOR  = "greg"
 
 # Inset, in px, between a terminal and an adjacent Gtk.Paned separator. The
@@ -3438,7 +3440,7 @@ class DevFrame(Adw.Application):
                 cwd=cwd, env=base_env, profile=base_profile)
         elif cmd:
             def on_spawn(term):
-                GLib.timeout_add(300, lambda: term.feed_child(cmd.encode('utf-8')) or False)
+                GLib.timeout_add(300, lambda: (term and term.feed_child(cmd.encode('utf-8'))) or False)
             terminal = self._new_terminal(
                 on_spawn=on_spawn, cwd=cwd, env=base_env, profile=base_profile)
         else:
@@ -3487,7 +3489,7 @@ class DevFrame(Adw.Application):
 
         primary_term = self._first_terminal_in(tab_root)
         if primary_term:
-            close_btn.connect("clicked", self._on_close_tab, primary_term)
+            self._connect_tab_close(close_btn, primary_term)
             self._attach_tab_context_menu(tab_box, primary_term)
 
         self._update_pane_bars(tab_root)
@@ -4339,8 +4341,13 @@ class DevFrame(Adw.Application):
             spawn_env = [f'{k}={v}' for k, v in merged.items()]
 
         def _spawn_cb(term, pid, *_):
-            if pid >= 0 and term in self.tabs:
-                self.tabs[term]['child_pid'] = pid
+            if pid > 0:
+                if term in self.tabs:
+                    self.tabs[term]['child_pid'] = pid
+                else:
+                    # Closed while spawning. VTE passes None for a terminal
+                    # that has already been finalised.
+                    self._hangup(pid, term.get_pty() if term else None)
             if on_spawn is not None and pid >= 0:
                 on_spawn(term)
 
@@ -4890,7 +4897,7 @@ class DevFrame(Adw.Application):
             self._update_pane_bars(tab_root)
             first_term = self._first_terminal_in(tab_root)
             if first_term:
-                close_btn.connect('clicked', self._on_close_tab, first_term)
+                self._connect_tab_close(close_btn, first_term)
                 self._attach_tab_context_menu(tab_box, first_term)
             self._show_notebook()
             idx = self.notebook.append_page(tab_root, tab_box)
@@ -4961,13 +4968,13 @@ class DevFrame(Adw.Application):
             # the PTY (kernel echo off) before we write — otherwise the bytes
             # echo twice (once via kernel, once via readline).
             def on_spawn(term):
-                GLib.timeout_add(300, lambda: term.feed_child(cmd.encode('utf-8')) or False)
+                GLib.timeout_add(300, lambda: (term and term.feed_child(cmd.encode('utf-8'))) or False)
             terminal = self._new_terminal(on_spawn=on_spawn, profile=profile, **spawn_kwargs)
         else:
             terminal = self._new_terminal(profile=profile, **spawn_kwargs)
         tab_icon = self._profile_icon(profile)
         tab_box, tab_label, close_btn, dot = self._make_tab_label(title, kind=kind, icon=tab_icon)
-        close_btn.connect("clicked", self._on_close_tab, terminal)
+        self._connect_tab_close(close_btn, terminal)
         if profile:
             color = profile.get('color', '')
             if color:
@@ -5017,8 +5024,13 @@ class DevFrame(Adw.Application):
                 priority=GLib.PRIORITY_LOW) and False)
 
     def _pane_has_foreground_process(self, terminal):
-        """True if the pty's foreground process group differs from the shell's
-        own — i.e. some child process (not just the login shell) is running."""
+        """True if something other than the shell itself is running.
+
+        Normally that shows as a foreground process group different from the
+        shell's own. An auto-execute command is the exception: bash runs it
+        from --init-file, before job control is on, so it shares the shell's
+        group and only shows up as a child in that group. (Jobs started later,
+        background ones included, always get a group of their own.)"""
         meta = self.tabs.get(terminal)
         pid = meta.get('child_pid') if meta else None
         if not pid:
@@ -5027,9 +5039,18 @@ class DevFrame(Adw.Application):
         if pty is None:
             return False
         try:
-            return os.tcgetpgrp(pty.get_fd()) != os.getpgid(pid)
-        except (OSError, ProcessLookupError):
+            if os.tcgetpgrp(pty.get_fd()) != os.getpgid(pid):
+                return True
+            kids = Path(f'/proc/{pid}/task/{pid}/children').read_text().split()
+        except OSError:
             return False
+        for kid in kids:
+            try:
+                if os.getpgid(int(kid)) == pid:
+                    return True
+            except OSError:
+                pass        # exited since we listed it
+        return False
 
     def _any_process_running(self):
         return any(self._pane_has_foreground_process(t) for t in self.tabs)
@@ -5095,6 +5116,12 @@ class DevFrame(Adw.Application):
                              if t in self.tabs), None)
         return None
 
+    def _connect_tab_close(self, close_btn, terminal):
+        """Weakly bound: the tab label outlives any one pane, and a strong
+        reference would keep a closed pane's terminal and pty alive with it."""
+        ref = weakref.ref(terminal)
+        close_btn.connect('clicked', lambda btn: self._on_close_tab(btn, ref()))
+
     def _on_close_tab(self, btn, terminal):
         """Close the whole tab (all panes). Called by the tab close button."""
         if terminal not in self.tabs and btn is not None:
@@ -5112,12 +5139,43 @@ class DevFrame(Adw.Application):
             return
         self._do_close_tab(tab_root)
 
+    @staticmethod
+    def _hangup(pid, pty):
+        """SIGHUP a shell's process group and its pty's foreground group.
+
+        `pid` must be a child VTE has not reaped yet: until then the kernel
+        cannot reuse it, even if the process is already dead."""
+        groups = {pid}      # VTE runs the shell under setsid(), so pgid == pid
+        if pty is not None:
+            try:
+                foreground = os.tcgetpgrp(pty.get_fd())
+                if foreground > 1:
+                    groups.add(foreground)
+            except OSError:
+                pass
+        for pgid in groups:
+            try:
+                os.killpg(pgid, signal.SIGHUP)
+            except ProcessLookupError:
+                pass        # already gone
+            except OSError as e:
+                logger.warning("Could not hang up process group %s: %s", pgid, e)
+
+    def _hangup_pane(self, terminal):
+        """Hang up whatever a pane is running. Call before dropping its
+        metadata. Not left to the pty closing when the widget is finalised:
+        any stray reference to the terminal would leave the child running."""
+        pid = self.tabs.get(terminal, {}).pop('child_pid', None)
+        if pid:
+            self._hangup(pid, terminal.get_pty())
+
     def _do_close_tab(self, tab_root):
         page_num = self.notebook.page_num(tab_root)
         if page_num < 0:
             return
         last_tab = self.notebook.get_n_pages() <= 1
         for t in [t for t, m in self.tabs.items() if m.get('tab_root') is tab_root]:
+            self._hangup_pane(t)
             self.tabs.pop(t, None)
         if self._active_terminal not in self.tabs:
             self._active_terminal = None
@@ -5328,6 +5386,7 @@ class DevFrame(Adw.Application):
             else:
                 grandparent.set_end_child(sibling)
 
+        self._hangup_pane(terminal)
         self.tabs.pop(terminal, None)
         self._refresh_sidebar_highlight()
         self._refresh_sidebar_attention()
@@ -5411,7 +5470,10 @@ class DevFrame(Adw.Application):
     def _on_child_exited(self, terminal, status):
         """VTE's child shell has exited.
 
-        Do nothing here but schedule an idle. Reaping the pane means
+        Forget the PID at once: VTE has reaped it, so the kernel may reuse it
+        and _hangup_pane() must never see it again.
+
+        Otherwise do nothing but schedule an idle. Reaping the pane means
         unparenting a Gtk.Paned child, and this handler runs inside VTE's own
         signal emission while it is tearing down the pty for that very widget
         — exactly the area of the documented segfault (see the
@@ -5419,6 +5481,7 @@ class DevFrame(Adw.Application):
         finished, and re-checks that the pane is still open, because a
         user-initiated close can easily win the race (closing a tab kills the
         children, so this signal fires *after* the tab is already gone)."""
+        self.tabs.get(terminal, {}).pop('child_pid', None)
         GLib.idle_add(self._reap_exited_pane, terminal, status,
                       priority=GLib.PRIORITY_DEFAULT_IDLE)
 
@@ -5427,7 +5490,6 @@ class DevFrame(Adw.Application):
         if meta is None:
             return False      # already closed — by the user, or by an earlier reap
         meta['exited'] = True
-        meta.pop('child_pid', None)   # nothing left to check for foreground work
 
         clean = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
         mode  = self.settings.get('close_on_exit', DEFAULT_SETTINGS['close_on_exit'])
@@ -5465,10 +5527,15 @@ class DevFrame(Adw.Application):
     # ----- tab context menu (right-click) + merge ----------------------------
 
     def _attach_tab_context_menu(self, tab_box, terminal):
-        """Attach a right-click gesture to a tab label that shows the context menu."""
+        """Attach a right-click gesture to a tab label that shows the context menu.
+
+        The closure must not capture tab_box: the box owns the gesture, which
+        owns the closure, and Python's collector cannot see that cycle. It
+        leaked every closed tab's label, and with it the terminal and pty."""
+        ref = weakref.ref(terminal)
         rc = Gtk.GestureClick(button=3)
-        rc.connect('pressed', lambda g, _n, x, y, _t=terminal, _b=tab_box:
-                   self._show_tab_context_menu(_t, _b, x, y))
+        rc.connect('pressed', lambda g, _n, x, y:
+                   self._show_tab_context_menu(ref(), g.get_widget(), x, y))
         tab_box.add_controller(rc)
 
     def _show_tab_context_menu(self, terminal, tab_box, x, y):
@@ -5534,6 +5601,16 @@ class DevFrame(Adw.Application):
                 btn.connect('clicked', lambda _, ot=other_term:
                             (popover.popdown(), self._merge_tab_into(ot, terminal)))
                 vbox.append(btn)
+
+        # The buttons' closures capture the popover and terminals: the same
+        # invisible cycle as in _attach_tab_context_menu. Break it once closed,
+        # from an idle because 'closed' fires inside a button's own click.
+        def discard():
+            popover.set_child(None)
+            if popover.get_parent() is not None:
+                popover.unparent()
+            return False
+        popover.connect('closed', lambda _p: GLib.idle_add(discard) and None)
 
         popover.set_child(vbox)
         popover.popup()
