@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 APP_NAME    = "ttyga"
 APP_ID      = "ca.greg.ttyga"
-APP_VERSION = "0.6.63"
+APP_VERSION = "0.6.64"
 APP_AUTHOR  = "greg"
 
 # Inset, in px, between a terminal and an adjacent Gtk.Paned separator. The
@@ -4364,7 +4364,7 @@ class DevFrame(Adw.Application):
         toast.set_timeout(timeout)
         overlay.add_toast(toast)
 
-    def _on_terminal_mouse_event(self, controller, event):
+    def _on_terminal_mouse_event(self, controller, _event):
         """Notice a drag that selected nothing and say why.
 
         VTE exposes no way to ask whether the child has enabled mouse
@@ -4375,6 +4375,12 @@ class DevFrame(Adw.Application):
         already used it is not worth commenting on.
 
         Always returns False — this only watches."""
+        # The signal's own event argument arrives as None: PyGObject 3.48 does
+        # not marshal GdkEvent (a non-GObject fundamental type) into a signal
+        # handler. The controller hands back the real one.
+        event = controller.get_current_event()
+        if event is None:
+            return False
         etype = event.get_event_type()
         if etype == Gdk.EventType.BUTTON_PRESS:
             if event.get_button() == Gdk.BUTTON_PRIMARY:

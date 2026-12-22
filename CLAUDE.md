@@ -179,6 +179,11 @@ Two consequences, both already handled:
   ttyga never sees the output stream, so the state cannot be read; it is
   inferred from the failed drag instead. Don't go looking for the API again.
 
+The handler must read `controller.get_current_event()`, **not** the signal's
+`event` argument: PyGObject 3.48 delivers that argument as `None`. Until 0.6.64
+it used the argument, so every event raised, the hint never once fired, and the
+journal took tens of thousands of tracebacks per boot.
+
 The probe is a `Gtk.EventControllerLegacy` at CAPTURE that always returns
 `False`. It must **not** become a `Gtk.Gesture`: a gesture joins VTE's gesture
 grouping and can claim the pointer sequence — the same failure `PANE_GUTTER`

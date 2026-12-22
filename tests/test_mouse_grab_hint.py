@@ -68,9 +68,13 @@ class StubEvent:
 
 
 class StubController:
-    """Stands in for the Gtk.EventControllerLegacy; only get_widget is used."""
-    def __init__(self, widget): self._w = widget
-    def get_widget(self):       return self._w
+    """Stands in for the Gtk.EventControllerLegacy. The event lives here, not in
+    the signal argument, because PyGObject delivers that argument as None."""
+    def __init__(self, widget, event):
+        self._w, self._e = widget, event
+
+    def get_widget(self):        return self._w
+    def get_current_event(self): return self._e
 
 
 def controllers(widget, cls):
@@ -86,6 +90,7 @@ class Runner:
         self.steps = [
             self.step_setup,
             self.step_phases,
+            self.step_no_event,
             self.step_hint_fires,
             self.step_hint_suppressed,
             self.step_cooldown,
@@ -108,14 +113,15 @@ class Runner:
     # --- helpers -------------------------------------------------------
     def drag(self, dx, dy, mods=0, button=Gdk.BUTTON_PRIMARY, press=True):
         """Feed a press/release pair; returns the handlers' return values."""
-        app, term, ctl = self.app, self.term, StubController(self.term)
+        def send(etype, pos):
+            ctl = StubController(self.term, StubEvent(etype, button, pos, mods))
+            # None is what the real signal passes; see StubController.
+            return self.app._on_terminal_mouse_event(ctl, None)
+
         rv = []
         if press:
-            rv.append(app._on_terminal_mouse_event(
-                ctl, StubEvent(Gdk.EventType.BUTTON_PRESS, button, (10.0, 10.0), mods)))
-        rv.append(app._on_terminal_mouse_event(
-            ctl, StubEvent(Gdk.EventType.BUTTON_RELEASE, button,
-                           (10.0 + dx, 10.0 + dy), mods)))
+            rv.append(send(Gdk.EventType.BUTTON_PRESS, (10.0, 10.0)))
+        rv.append(send(Gdk.EventType.BUTTON_RELEASE, (10.0 + dx, 10.0 + dy)))
         return rv
 
     def reset_cooldown(self):
@@ -160,6 +166,12 @@ class Runner:
         # selection sequence — see the module docstring.
         check('mouse probe is not a Gtk.Gesture',
               bool(legacy) and not isinstance(legacy[0], Gtk.Gesture))
+
+    def step_no_event(self):
+        """The signal cannot be emitted from here (PyGObject will not marshal a
+        GdkEvent in either direction), so call the handler as it would be."""
+        rv = self.app._on_terminal_mouse_event(StubController(self.term, None), None)
+        check('no current event is ignored, not raised on', rv is False, str(rv))
 
     def step_hint_fires(self):
         self.reset_cooldown()
